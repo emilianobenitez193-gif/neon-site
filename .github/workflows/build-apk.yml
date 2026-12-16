@@ -60,23 +60,36 @@ jobs:
                   applicationId = "com.neonsite.game"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "0.1"
+                  versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt() + 10
+                  versionName = "0.2"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = "17" }
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("neonsite.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
+              }
           }
           EOF
           cat > $B/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
               <application
                   android:label="Neon Site"
                   android:icon="@mipmap/ic_launcher"
                   android:allowBackup="false"
+                  android:usesCleartextTraffic="true"
                   android:hardwareAccelerated="true">
                   <activity
                       android:name=".MainActivity"
@@ -127,6 +140,7 @@ jobs:
           class MainActivity : Activity() {
               private lateinit var web: WebView
               private var lastBack = 0L
+              private lateinit var lan: LanBridge
 
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -145,6 +159,8 @@ jobs:
                   web.setBackgroundColor(0xFF0B1118.toInt())
                   web.overScrollMode = View.OVER_SCROLL_NEVER
                   setContentView(web)
+                  lan = LanBridge(this, web)
+                  web.addJavascriptInterface(lan, "NeonLan")
                   web.loadUrl("file:///android_asset/index.html")
               }
 
@@ -171,9 +187,864 @@ jobs:
                   else { lastBack = now; Toast.makeText(this, "Pulsa de nuevo para salir", Toast.LENGTH_SHORT).show() }
               }
 
-              override fun onDestroy() { web.destroy(); super.onDestroy() }
+              override fun onDestroy() { lan.shutdown(); web.destroy(); super.onDestroy() }
           }
           EOF
+          cat > $B/java/com/neonsite/game/Json.java <<'EOF'
+          package com.neonsite.game;
+
+          import java.util.*;
+
+          /** JSON minimo (sin dependencias) para el protocolo del servidor LAN. */
+          final class Json {
+              private final String s;
+              private int i;
+
+              private Json(String s) { this.s = s; }
+
+              static Object parse(String s) {
+                  Json j = new Json(s);
+                  return j.val();
+              }
+
+              private void ws() { while (i < s.length() && s.charAt(i) <= ' ') i++; }
+
+              private Object val() {
+                  ws();
+                  char c = s.charAt(i);
+                  if (c == '{') {
+                      i++;
+                      Map<String, Object> m = new LinkedHashMap<String, Object>();
+                      ws();
+                      if (s.charAt(i) == '}') { i++; return m; }
+                      while (true) {
+                          ws();
+                          String k = readStr();
+                          ws();
+                          i++; // ':'
+                          m.put(k, val());
+                          ws();
+                          char d = s.charAt(i++);
+                          if (d == '}') break;
+                      }
+                      return m;
+                  }
+                  if (c == '[') {
+                      i++;
+                      List<Object> l = new ArrayList<Object>();
+                      ws();
+                      if (s.charAt(i) == ']') { i++; return l; }
+                      while (true) {
+                          l.add(val());
+                          ws();
+                          char d = s.charAt(i++);
+                          if (d == ']') break;
+                      }
+                      return l;
+                  }
+                  if (c == '"') return readStr();
+                  if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
+                  if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
+                  if (s.startsWith("null", i)) { i += 4; return null; }
+                  int st = i;
+                  while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) i++;
+                  return Double.valueOf(s.substring(st, i));
+              }
+
+              private String readStr() {
+                  StringBuilder b = new StringBuilder();
+                  i++; // comilla de apertura
+                  while (true) {
+                      char c = s.charAt(i++);
+                      if (c == '"') break;
+                      if (c == '\\') {
+                          char e = s.charAt(i++);
+                          switch (e) {
+                              case 'n': b.append('\n'); break;
+                              case 't': b.append('\t'); break;
+                              case 'r': b.append('\r'); break;
+                              case 'b': b.append('\b'); break;
+                              case 'f': b.append('\f'); break;
+                              case 'u': b.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; break;
+                              default: b.append(e);
+                          }
+                      } else {
+                          b.append(c);
+                      }
+                  }
+                  return b.toString();
+              }
+
+              static String toJson(Object o) {
+                  StringBuilder b = new StringBuilder();
+                  w(b, o);
+                  return b.toString();
+              }
+
+              @SuppressWarnings("unchecked")
+              private static void w(StringBuilder b, Object o) {
+                  if (o == null) {
+                      b.append("null");
+                  } else if (o instanceof String) {
+                      String t = (String) o;
+                      b.append('"');
+                      for (int k = 0; k < t.length(); k++) {
+                          char c = t.charAt(k);
+                          if (c == '"' || c == '\\') b.append('\\').append(c);
+                          else if (c < ' ') b.append(String.format("\\u%04x", (int) c));
+                          else b.append(c);
+                      }
+                      b.append('"');
+                  } else if (o instanceof Number) {
+                      double d = ((Number) o).doubleValue();
+                      if (Double.isNaN(d) || Double.isInfinite(d)) b.append(0);
+                      else if (d == Math.rint(d) && Math.abs(d) < 1e15) b.append((long) d);
+                      else b.append(d);
+                  } else if (o instanceof Boolean) {
+                      b.append(o.toString());
+                  } else if (o instanceof Map) {
+                      b.append('{');
+                      boolean f = true;
+                      for (Map.Entry<String, Object> e : ((Map<String, Object>) o).entrySet()) {
+                          if (!f) b.append(',');
+                          f = false;
+                          w(b, e.getKey());
+                          b.append(':');
+                          w(b, e.getValue());
+                      }
+                      b.append('}');
+                  } else if (o instanceof List) {
+                      b.append('[');
+                      boolean f = true;
+                      for (Object x : (List<Object>) o) {
+                          if (!f) b.append(',');
+                          f = false;
+                          w(b, x);
+                      }
+                      b.append(']');
+                  } else {
+                      w(b, o.toString());
+                  }
+              }
+
+              /** Construye un mapa a partir de pares clave, valor. */
+              static Map<String, Object> m(Object... kv) {
+                  Map<String, Object> r = new LinkedHashMap<String, Object>();
+                  for (int k = 0; k + 1 < kv.length; k += 2) r.put((String) kv[k], kv[k + 1]);
+                  return r;
+              }
+          }
+          EOF
+          cat > $B/java/com/neonsite/game/WsConn.java <<'EOF'
+          package com.neonsite.game;
+
+          import java.io.*;
+          import java.net.Socket;
+          import java.nio.charset.Charset;
+          import java.security.MessageDigest;
+          import java.util.Base64;
+
+          /** Conexion WebSocket (RFC 6455) minima: solo texto, sin fragmentacion. */
+          final class WsConn {
+              static final Charset UTF8 = Charset.forName("UTF-8");
+              final Socket sock;
+              private final InputStream in;
+              private final OutputStream out;
+              volatile boolean open = true;
+
+              WsConn(Socket s) throws IOException {
+                  sock = s;
+                  in = new BufferedInputStream(s.getInputStream());
+                  out = s.getOutputStream();
+              }
+
+              boolean handshake() throws Exception {
+                  StringBuilder sb = new StringBuilder();
+                  while (!(sb.length() >= 4 && sb.substring(sb.length() - 4).equals("\r\n\r\n"))) {
+                      int b = in.read();
+                      if (b < 0) return false;
+                      sb.append((char) b);
+                      if (sb.length() > 8192) return false;
+                  }
+                  String key = null;
+                  for (String line : sb.toString().split("\r\n")) {
+                      if (line.toLowerCase().startsWith("sec-websocket-key:")) key = line.substring(18).trim();
+                  }
+                  if (key == null) return false;
+                  String acc = Base64.getEncoder().encodeToString(
+                          MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(UTF8)));
+                  String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          + "Sec-WebSocket-Accept: " + acc + "\r\n\r\n";
+                  synchronized (out) {
+                      out.write(resp.getBytes(UTF8));
+                      out.flush();
+                  }
+                  return true;
+              }
+
+              private void readFully(byte[] b) throws IOException {
+                  int n = 0;
+                  while (n < b.length) {
+                      int r = in.read(b, n, b.length - n);
+                      if (r < 0) throw new EOFException();
+                      n += r;
+                  }
+              }
+
+              /** Devuelve el siguiente mensaje de texto, o null si la conexion se cerro. */
+              String readFrame() throws IOException {
+                  while (true) {
+                      int b0 = in.read();
+                      if (b0 < 0) return null;
+                      int b1 = in.read();
+                      if (b1 < 0) return null;
+                      int op = b0 & 0x0f;
+                      long len = b1 & 0x7f;
+                      if (len == 126) {
+                          len = (in.read() << 8) | in.read();
+                      } else if (len == 127) {
+                          long l = 0;
+                          for (int k = 0; k < 8; k++) l = (l << 8) | in.read();
+                          len = l;
+                      }
+                      boolean masked = (b1 & 0x80) != 0;
+                      byte[] mask = new byte[4];
+                      if (masked) readFully(mask);
+                      if (len < 0 || len > 65536) return null;
+                      byte[] data = new byte[(int) len];
+                      readFully(data);
+                      if (masked) for (int k = 0; k < data.length; k++) data[k] = (byte) (data[k] ^ mask[k % 4]);
+                      if (op == 1) return new String(data, UTF8);
+                      if (op == 8) return null;
+                      if (op == 9) sendFrame(10, data);
+                  }
+              }
+
+              void sendFrame(int op, byte[] d) {
+                  if (!open) return;
+                  try {
+                      synchronized (out) {
+                          out.write(0x80 | op);
+                          if (d.length < 126) {
+                              out.write(d.length);
+                          } else if (d.length < 65536) {
+                              out.write(126);
+                              out.write(d.length >> 8);
+                              out.write(d.length & 0xff);
+                          } else {
+                              out.write(127);
+                              for (int k = 7; k >= 0; k--) out.write((int) (((long) d.length >> (8 * k)) & 0xff));
+                          }
+                          out.write(d);
+                          out.flush();
+                      }
+                  } catch (IOException e) {
+                      open = false;
+                  }
+              }
+
+              void send(String text) { sendFrame(1, text.getBytes(UTF8)); }
+
+              void close() {
+                  open = false;
+                  try { sock.close(); } catch (IOException e) { /* nada */ }
+              }
+          }
+          EOF
+          cat > $B/java/com/neonsite/game/LanServer.java <<'EOF'
+          package com.neonsite.game;
+
+          import java.io.IOException;
+          import java.net.*;
+          import java.util.*;
+
+          /**
+           * Servidor LAN integrado: sala + WebSocket + descubrimiento UDP + estado de partida.
+           * El servidor es la autoridad de vida, muertes, estadisticas, reaparicion y tiempo.
+           */
+          final class LanServer {
+              static final int DISCOVERY_PORT = 45454;
+              /** {dano cuerpo, dano cabeza, cadencia (s)} por arma: debe coincidir con WEAPONS del juego. */
+              static final double[][] W = {{34, 92, .22}, {48, 96, .55}, {70, 150, .9}, {12, 36, .04}, {26, 78, .1}};
+              static long RESPAWN_NS = 10000000000L;
+
+              static final class Pl {
+                  int id, slot, ch, wep = 4, hp = 100, k, d;
+                  WsConn c;
+                  String name;
+                  boolean host, alive = true, again;
+                  double x, y, z, yaw, pitch, dmg;
+                  long respawnNs, lastHitNs, lastShotNs, lastRecvNs;
+              }
+
+              final String code;
+              final int maxP, durMin;
+              final String map;
+              int durSec;
+              volatile boolean running;
+              volatile Runnable onClosed;
+              private final Object lock = new Object();
+              private final List<Pl> players = new ArrayList<Pl>();
+              private ServerSocket ss;
+              private DatagramSocket udp;
+              private int port, nextId = 0;
+              private String state = "lobby";
+              private long endNs;
+              private boolean closedNotified;
+
+              LanServer(String code, int maxP, String map, int durMin) {
+                  this.code = code;
+                  this.maxP = Math.max(2, Math.min(4, maxP));
+                  this.map = map;
+                  this.durMin = Math.max(1, Math.min(30, durMin));
+                  this.durSec = this.durMin * 60;
+              }
+
+              int start() throws IOException {
+                  ss = new ServerSocket(0);
+                  port = ss.getLocalPort();
+                  udp = new DatagramSocket(null);
+                  udp.setReuseAddress(true);
+                  try {
+                      udp.bind(new InetSocketAddress(DISCOVERY_PORT));
+                      udp.setBroadcast(true);
+                  } catch (IOException e) {
+                      ss.close();
+                      udp.close();
+                      throw new IOException("No se pudo abrir el puerto de descubrimiento " + DISCOVERY_PORT + ": " + e.getMessage());
+                  }
+                  running = true;
+                  spawn("lan-accept", new Runnable() { public void run() { acceptLoop(); } });
+                  spawn("lan-udp", new Runnable() { public void run() { udpLoop(); } });
+                  spawn("lan-tick", new Runnable() { public void run() { tickLoop(); } });
+                  return port;
+              }
+
+              private static void spawn(String n, Runnable r) {
+                  Thread t = new Thread(r, n);
+                  t.setDaemon(true);
+                  t.start();
+              }
+
+              // ---------------------------------------------------------------- red
+              private void acceptLoop() {
+                  while (running) {
+                      try {
+                          final Socket s = ss.accept();
+                          s.setTcpNoDelay(true);
+                          spawn("lan-client", new Runnable() { public void run() { client(s); } });
+                      } catch (IOException e) {
+                          if (!running) return;
+                      }
+                  }
+              }
+
+              private void udpLoop() {
+                  byte[] buf = new byte[256];
+                  while (running) {
+                      try {
+                          DatagramPacket dp = new DatagramPacket(buf, buf.length);
+                          udp.receive(dp);
+                          String q = new String(dp.getData(), 0, dp.getLength(), WsConn.UTF8);
+                          if (q.equals("NEONSITE?" + code)) {
+                              byte[] r = ("NEONSITE!" + code + ":" + port).getBytes(WsConn.UTF8);
+                              udp.send(new DatagramPacket(r, r.length, dp.getAddress(), dp.getPort()));
+                          }
+                      } catch (IOException e) {
+                          if (!running) return;
+                      }
+                  }
+              }
+
+              private void client(Socket s) {
+                  WsConn c = null;
+                  try {
+                      c = new WsConn(s);
+                      s.setSoTimeout(8000);
+                      if (!c.handshake()) { c.close(); return; }
+                      s.setSoTimeout(0);
+                      String m;
+                      while (running && (m = c.readFrame()) != null) {
+                          try { handle(c, m); } catch (Exception e) { /* mensaje invalido: se ignora */ }
+                      }
+                  } catch (Exception e) {
+                      /* conexion rota */
+                  } finally {
+                      if (c != null) drop(c);
+                  }
+              }
+
+              /** Busca una sala por codigo en la red local. Devuelve "ip:puerto" o null. */
+              static String find(String code, int totalMs, List<InetAddress> targets) {
+                  DatagramSocket s = null;
+                  try {
+                      s = new DatagramSocket();
+                      s.setBroadcast(true);
+                      s.setSoTimeout(300);
+                      byte[] q = ("NEONSITE?" + code).getBytes(WsConn.UTF8);
+                      byte[] buf = new byte[256];
+                      String pre = "NEONSITE!" + code + ":";
+                      long end = System.currentTimeMillis() + totalMs;
+                      while (System.currentTimeMillis() < end) {
+                          for (InetAddress a : targets) {
+                              try { s.send(new DatagramPacket(q, q.length, a, DISCOVERY_PORT)); } catch (Exception e) { /* siguiente */ }
+                          }
+                          long until = System.currentTimeMillis() + 700;
+                          while (System.currentTimeMillis() < until) {
+                              try {
+                                  DatagramPacket dp = new DatagramPacket(buf, buf.length);
+                                  s.receive(dp);
+                                  String r = new String(dp.getData(), 0, dp.getLength(), WsConn.UTF8);
+                                  if (r.startsWith(pre)) return dp.getAddress().getHostAddress() + ":" + r.substring(pre.length());
+                              } catch (SocketTimeoutException e) { /* seguir esperando */ }
+                          }
+                      }
+                  } catch (Exception e) {
+                      /* sin resultado */
+                  } finally {
+                      if (s != null) s.close();
+                  }
+                  return null;
+              }
+
+              // ------------------------------------------------------------ utilidades
+              private static String str(Map<String, Object> o, String k) {
+                  Object v = o.get(k);
+                  return v instanceof String ? (String) v : "";
+              }
+
+              private static double num(Map<String, Object> o, String k, double def) {
+                  Object v = o.get(k);
+                  if (v instanceof Number) {
+                      double d = ((Number) v).doubleValue();
+                      if (!Double.isNaN(d) && !Double.isInfinite(d)) return d;
+                  }
+                  return def;
+              }
+
+              private static boolean bool(Map<String, Object> o, String k) { return Boolean.TRUE.equals(o.get(k)); }
+
+              private static int clampI(double v, int a, int b) { return (int) Math.max(a, Math.min(b, v)); }
+
+              private static double r2(double v) { return Math.round(v * 100.0) / 100.0; }
+
+              private Pl of(WsConn c) {
+                  for (Pl p : players) if (p.c == c) return p;
+                  return null;
+              }
+
+              private Pl byId(int id) {
+                  for (Pl p : players) if (p.id == id) return p;
+                  return null;
+              }
+
+              private int freeSlot() {
+                  for (int s = 0; s < 4; s++) {
+                      boolean used = false;
+                      for (Pl p : players) if (p.slot == s) used = true;
+                      if (!used) return s;
+                  }
+                  return 0;
+              }
+
+              private void send(WsConn c, Map<String, Object> m) { c.send(Json.toJson(m)); }
+
+              private void all(Map<String, Object> m) {
+                  String t = Json.toJson(m);
+                  for (Pl p : players) p.c.send(t);
+              }
+
+              private void err(WsConn c, String msg) { send(c, Json.m("t", "err", "msg", msg)); }
+
+              // ---------------------------------------------------------------- logica
+              @SuppressWarnings("unchecked")
+              private void handle(WsConn c, String raw) {
+                  Object parsed = Json.parse(raw);
+                  if (!(parsed instanceof Map)) return;
+                  Map<String, Object> o = (Map<String, Object>) parsed;
+                  String t = str(o, "t");
+                  synchronized (lock) {
+                      long now = System.nanoTime();
+                      Pl p = of(c);
+                      if (p != null) p.lastRecvNs = now;
+                      if (t.equals("join")) { join(c, o); return; }
+                      if (p == null) return;
+                      if (t.equals("ping")) {
+                          send(c, Json.m("t", "pong"));
+                      } else if (t.equals("sel") && state.equals("lobby")) {
+                          p.ch = clampI(num(o, "ch", p.ch), 0, 3);
+                          p.wep = clampI(num(o, "wep", p.wep), 0, 4);
+                          lobby();
+                      } else if (t.equals("start")) {
+                          if (p.host && state.equals("lobby") && players.size() >= 2) beginRound();
+                          else if (p.host && state.equals("lobby")) err(c, "Hacen falta al menos 2 jugadores.");
+                      } else if (t.equals("pos")) {
+                          if (state.equals("playing") && p.alive) {
+                              double x = num(o, "x", p.x), y = num(o, "y", p.y), z = num(o, "z", p.z);
+                              if (Math.abs(x) < 60 && Math.abs(z) < 60 && y > -10 && y < 40) {
+                                  p.x = x; p.y = y; p.z = z;
+                                  p.yaw = num(o, "yaw", p.yaw);
+                                  p.pitch = num(o, "pitch", p.pitch);
+                              }
+                          }
+                      } else if (t.equals("shoot")) {
+                          if (state.equals("playing") && p.alive && now - p.lastShotNs >= (long) (W[p.wep][2] * 0.5e9)) {
+                              p.lastShotNs = now;
+                              Object a = o.get("o"), b = o.get("e");
+                              if (okVec(a) && okVec(b)) {
+                                  String msg = Json.toJson(Json.m("t", "shoot", "id", p.id, "o", a, "e", b));
+                                  for (Pl q : players) if (q != p) q.c.send(msg);
+                              }
+                          }
+                      } else if (t.equals("hit")) {
+                          hit(p, o, now);
+                      } else if (t.equals("again")) {
+                          if (state.equals("ended")) {
+                              p.again = true;
+                              checkAgain();
+                          }
+                      } else if (t.equals("leave")) {
+                          drop(c);
+                      }
+                  }
+              }
+
+              private static boolean okVec(Object v) {
+                  if (!(v instanceof List)) return false;
+                  List<?> l = (List<?>) v;
+                  if (l.size() != 3) return false;
+                  for (Object x : l) {
+                      if (!(x instanceof Number)) return false;
+                      double d = ((Number) x).doubleValue();
+                      if (Double.isNaN(d) || Math.abs(d) > 500) return false;
+                  }
+                  return true;
+              }
+
+              private void join(WsConn c, Map<String, Object> o) {
+                  if (of(c) != null) return;
+                  if (!code.equals(str(o, "code"))) {
+                      err(c, "CÓDIGO INVÁLIDO O SALA NO DISPONIBLE");
+                      c.close();
+                      return;
+                  }
+                  boolean wantHost = bool(o, "host");
+                  boolean hasHost = false;
+                  for (Pl q : players) if (q.host) hasHost = true;
+                  if (wantHost && (!c.sock.getInetAddress().isLoopbackAddress() || hasHost)) {
+                      err(c, "CÓDIGO INVÁLIDO O SALA NO DISPONIBLE");
+                      c.close();
+                      return;
+                  }
+                  if (!state.equals("lobby")) {
+                      err(c, "LA PARTIDA YA NO ESTÁ DISPONIBLE");
+                      c.close();
+                      return;
+                  }
+                  if (players.size() >= maxP) {
+                      err(c, "LA SALA YA ALCANZÓ SU CAPACIDAD MÁXIMA");
+                      c.close();
+                      return;
+                  }
+                  Pl p = new Pl();
+                  p.id = nextId++;
+                  p.c = c;
+                  p.host = wantHost;
+                  p.slot = freeSlot();
+                  p.name = wantHost ? "Anfitrión" : "Jugador " + p.id;
+                  p.ch = clampI(num(o, "ch", 0), 0, 3);
+                  p.wep = clampI(num(o, "wep", 4), 0, 4);
+                  p.lastRecvNs = System.nanoTime();
+                  players.add(p);
+                  send(c, Json.m("t", "welcome", "id", p.id, "host", p.host, "code", code));
+                  lobby();
+              }
+
+              private List<Object> plist() {
+                  List<Object> l = new ArrayList<Object>();
+                  for (Pl p : players) l.add(Json.m("id", p.id, "name", p.name, "ch", p.ch, "wep", p.wep, "host", p.host, "slot", p.slot));
+                  return l;
+              }
+
+              private void lobby() {
+                  all(Json.m("t", "lobby", "players", plist(), "max", maxP, "map", map, "dur", durMin));
+              }
+
+              private void beginRound() {
+                  state = "playing";
+                  endNs = System.nanoTime() + durSec * 1000000000L;
+                  for (Pl p : players) {
+                      p.hp = 100; p.k = 0; p.d = 0; p.dmg = 0; p.alive = true; p.again = false;
+                      p.lastHitNs = 0; p.lastShotNs = 0;
+                  }
+                  all(Json.m("t", "start", "map", map, "dur", durMin, "secs", durSec, "players", plist()));
+              }
+
+              private void hit(Pl p, Map<String, Object> o, long now) {
+                  if (!state.equals("playing") || !p.alive) return;
+                  Pl t = byId((int) num(o, "target", -1));
+                  if (t == null || t == p || !t.alive) return;
+                  if (now - p.lastHitNs < (long) (W[p.wep][2] * 0.5e9)) return;
+                  double dx = p.x - t.x, dy = p.y - t.y, dz = p.z - t.z;
+                  if (Math.sqrt(dx * dx + dy * dy + dz * dz) > 95) return;
+                  p.lastHitNs = now;
+                  boolean head = bool(o, "head");
+                  double dmg = head ? W[p.wep][1] : W[p.wep][0];
+                  int before = t.hp;
+                  t.hp = Math.max(0, t.hp - (int) dmg);
+                  p.dmg += Math.min(dmg, before);
+                  all(Json.m("t", "dmg", "id", t.id, "hp", t.hp, "by", p.id, "head", head));
+                  if (t.hp <= 0) {
+                      t.alive = false;
+                      t.d++;
+                      p.k++;
+                      t.respawnNs = now + RESPAWN_NS;
+                      all(Json.m("t", "kill", "killer", p.id, "victim", t.id, "kn", p.name, "vn", t.name, "head", head,
+                              "wait", RESPAWN_NS / 1000000000L));
+                  }
+              }
+
+              private void checkAgain() {
+                  int n = 0;
+                  for (Pl p : players) if (p.again) n++;
+                  all(Json.m("t", "again", "votes", n, "need", players.size()));
+                  if (n == players.size() && players.size() >= 2) beginRound();
+              }
+
+              private void finish() {
+                  state = "ended";
+                  List<Object> res = new ArrayList<Object>();
+                  for (Pl p : players) {
+                      p.again = false;
+                      res.add(Json.m("id", p.id, "name", p.name, "k", p.k, "d", p.d, "dmg", Math.round(p.dmg),
+                              "score", p.k * 100 + Math.round(p.dmg)));
+                  }
+                  all(Json.m("t", "end", "res", res, "dur", durMin));
+              }
+
+              private void tickLoop() {
+                  while (running) {
+                      try { Thread.sleep(66); } catch (InterruptedException e) { return; }
+                      synchronized (lock) {
+                          long now = System.nanoTime();
+                          for (Pl p : new ArrayList<Pl>(players)) {
+                              if (now - p.lastRecvNs > 12000000000L) drop(p.c);
+                          }
+                          if (!running || !state.equals("playing")) continue;
+                          for (Pl p : players) {
+                              if (!p.alive && now >= p.respawnNs) {
+                                  p.alive = true;
+                                  p.hp = 100;
+                                  all(Json.m("t", "respawn", "id", p.id, "slot", p.slot));
+                              }
+                          }
+                          List<Object> arr = new ArrayList<Object>();
+                          for (Pl p : players) {
+                              List<Object> a = new ArrayList<Object>();
+                              a.add(p.id); a.add(r2(p.x)); a.add(r2(p.y)); a.add(r2(p.z));
+                              a.add(r2(p.yaw)); a.add(r2(p.pitch)); a.add(p.hp); a.add(p.k); a.add(p.d); a.add(p.alive ? 1 : 0);
+                              arr.add(a);
+                          }
+                          long left = Math.max(0, (endNs - now) / 1000000000L);
+                          all(Json.m("t", "snap", "left", left, "p", arr));
+                          if (now >= endNs) finish();
+                      }
+                  }
+              }
+
+              /** Quita a un jugador. Si era el anfitrion, cierra la sala completa. */
+              private void drop(WsConn c) {
+                  synchronized (lock) {
+                      Pl p = of(c);
+                      c.close();
+                      if (p == null) return;
+                      players.remove(p);
+                      if (p.host) {
+                          for (Pl q : players) q.c.send(Json.toJson(Json.m("t", "closed")));
+                          stop();
+                          return;
+                      }
+                      all(Json.m("t", "left", "id", p.id, "name", p.name));
+                      if (state.equals("lobby")) lobby();
+                      else if (state.equals("ended")) checkAgain();
+                  }
+              }
+
+              void stop() {
+                  running = false;
+                  try { if (ss != null) ss.close(); } catch (IOException e) { /* nada */ }
+                  if (udp != null) udp.close();
+                  List<Pl> copy;
+                  synchronized (lock) { copy = new ArrayList<Pl>(players); players.clear(); }
+                  for (Pl p : copy) p.c.close();
+                  Runnable r = onClosed;
+                  if (r != null && !closedNotified) {
+                      closedNotified = true;
+                      r.run();
+                  }
+              }
+          }
+          EOF
+          cat > $B/java/com/neonsite/game/LanBridge.java <<'EOF'
+          package com.neonsite.game;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.net.wifi.WifiManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.InterfaceAddress;
+          import java.net.NetworkInterface;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          /** Puente entre el juego (JavaScript) y el servidor LAN nativo. Se expone como "NeonLan". */
+          public class LanBridge {
+              private final Activity act;
+              private final WebView web;
+              private LanServer server;
+              private WifiManager.MulticastLock mlock;
+
+              public LanBridge(Activity a, WebView w) {
+                  act = a;
+                  web = w;
+              }
+
+              private static boolean isLanIface(NetworkInterface ni) {
+                  String n = ni.getName().toLowerCase();
+                  return n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("eth")
+                          || n.startsWith("p2p");
+              }
+
+              /** IP local de la red Wi-Fi / punto de acceso, o null si no hay. */
+              private static String localIp() {
+                  try {
+                      for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                          if (!ni.isUp() || ni.isLoopback() || !isLanIface(ni)) continue;
+                          for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                              InetAddress a = ia.getAddress();
+                              if (a instanceof Inet4Address && a.isSiteLocalAddress()) return a.getHostAddress();
+                          }
+                      }
+                  } catch (Exception e) {
+                      /* sin red */
+                  }
+                  return null;
+              }
+
+              private static List<InetAddress> broadcastTargets() {
+                  List<InetAddress> l = new ArrayList<InetAddress>();
+                  try {
+                      for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                          if (!ni.isUp() || ni.isLoopback() || !isLanIface(ni)) continue;
+                          for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                              if (ia.getBroadcast() != null) l.add(ia.getBroadcast());
+                          }
+                      }
+                      l.add(InetAddress.getByName("255.255.255.255"));
+                  } catch (Exception e) {
+                      /* se usa lo que haya */
+                  }
+                  return l;
+              }
+
+              private void lockMulticast() {
+                  try {
+                      WifiManager wm = (WifiManager) act.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null && mlock == null) {
+                          mlock = wm.createMulticastLock("neonsite");
+                          mlock.setReferenceCounted(false);
+                          mlock.acquire();
+                      }
+                  } catch (Exception e) {
+                      /* algunos equipos no lo necesitan */
+                  }
+              }
+
+              private void unlockMulticast() {
+                  try {
+                      if (mlock != null && mlock.isHeld()) mlock.release();
+                  } catch (Exception e) {
+                      /* nada */
+                  }
+                  mlock = null;
+              }
+
+              @JavascriptInterface
+              public synchronized String startHost(String code, int max, String map, int dur) {
+                  stopHost();
+                  try {
+                      String ip = localIp();
+                      if (ip == null) {
+                          return Json.toJson(Json.m("ok", false,
+                                  "err", "SIN WI-FI: conéctate a una red Wi-Fi (o activa tu punto de acceso) para crear la sala."));
+                      }
+                      lockMulticast();
+                      LanServer s = new LanServer(code, max, map, dur);
+                      int port = s.start();
+                      server = s;
+                      return Json.toJson(Json.m("ok", true, "port", port, "ip", ip));
+                  } catch (Exception e) {
+                      unlockMulticast();
+                      return Json.toJson(Json.m("ok", false, "err", "No se pudo iniciar el servidor: " + e.getMessage()));
+                  }
+              }
+
+              @JavascriptInterface
+              public synchronized void stopHost() {
+                  if (server != null) {
+                      server.stop();
+                      server = null;
+                  }
+                  unlockMulticast();
+              }
+
+              @JavascriptInterface
+              public void find(final String code) {
+                  new Thread(new Runnable() {
+                      public void run() {
+                          String res;
+                          if (localIp() == null) {
+                              res = Json.toJson(Json.m("ok", false,
+                                      "err", "SIN WI-FI: conéctate a la misma red Wi-Fi que el anfitrión."));
+                          } else {
+                              lockMulticast();
+                              String hp = LanServer.find(code, 4500, broadcastTargets());
+                              unlockMulticastIfIdle();
+                              if (hp == null) {
+                                  res = Json.toJson(Json.m("ok", false, "err",
+                                          "CÓDIGO INVÁLIDO O SALA NO DISPONIBLE. Si el código es correcto, revisa que ambos "
+                                                  + "estén en la misma Wi-Fi y que la red no bloquee la comunicación entre dispositivos."));
+                              } else {
+                                  int k = hp.lastIndexOf(':');
+                                  res = Json.toJson(Json.m("ok", true, "ip", hp.substring(0, k),
+                                          "port", Integer.parseInt(hp.substring(k + 1))));
+                              }
+                          }
+                          final String js = "window.__lanFound&&window.__lanFound(" + res + ")";
+                          act.runOnUiThread(new Runnable() {
+                              public void run() {
+                                  web.evaluateJavascript(js, null);
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private synchronized void unlockMulticastIfIdle() {
+                  if (server == null) unlockMulticast();
+              }
+
+              public void shutdown() {
+                  stopHost();
+              }
+          }
+          EOF
+          echo 'MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWtMIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFAsLCPkxRuS6ae3TK0+b70LkM7c9AgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQXRerpfFJ5P4byS9czvdqNwSCBNBCEUhWv8V1jzdJFlJXTpci/VNAbS1gwQWtJxobCgoC8ysAUX4bckUOZweVhC8F5bUC8cTEyuFXOsJUqx2yXZkDLmaY47zs+Z0PpgYoGuVbckIW3ZgLAayALv39HjvjlroPmcREwTaCKToYEzUpFFGqLi11XDIQZIEm4kDvDQKl4ypvCBZTuz0BXN1xaxKEZWxe0O+jY+Y+6lS5sZ4lhUzRoHDqn/dKvhTDLsOydDCziLhDFApMTCbTjdGp9dGSLNtLcGXOifHdfTRqnloxKLBJ+IIHpYh+Zm8+OfqycrwJ06D5xDDEvN0/CukjcUOkJPZaklcgWlohHUA/MryefYcOcFsAZfInOdr586s5TQZklqDr5aehyBdJYvuKFDFLQkmw97y8RxpsxScKK+zAJYUvQWbFAj2JK8x2My9LkS48DBGpxxWfT1RlWzwjer+Nq61vFOw6a60Cm4IAZbtoO7cscKU5/PWkW0SzhYLdkUv6Bgo1gX3a+bFzwpze75nvDbbV1bYFs2HsCD8CAO8r6esYqqQ2kz0V/8DtacYH0kQK3lpC0nSV3pgBcdXQT0PQ8cdqToFsFv0hNf7GTqUWy+08AFPQLIPYJfgAovx4r0Nx24alAi4irq4TB4a4+gwYkq2yJBiQDJhBsy/lXyuzXhsRfnu3yRjPkpF1Pea5Iyi+RPH1XnQNayImGots30lp30F5rcAykWTCFV0EpDyiYtQ8phuQrhmZVDfVK4sY8W+lmKtOkTQAB1pHAsfVTyIvd5lfY+LcJ/UuumDU126nMKW2EHKpF51YuBE/LIXzLWbkpmy6AuJIjmo3WO+D9XEF+GTcjwP/koUTLaPsYWUC0VOBjvaiaktG5O5AyyYBlAVD8TfPBZb7dC3yhzXuqi4a8VXa5alM4f/SsU8rMkDEZxXlsI0AQo59EfjJD2OCILaTh8wiEb3Ef3J52H/v9szi7E4yNFRsZ0xAI45zuVG0BbGhagC0DoXe3zYWy2xUtwH74WG9FYqUAMU9NGwxOOgKwFcQK8VUzSIq8VerAZ6S7nX7Buv3n2GFJljxxbGCr/Wb67X411ibASNJ5paRwQr860WHc4LbmKPVmH51oomJU6ZVvCDd7JbMonHCrjgOy56njvTuuUT93zHF36P90McUF8g8Pd3bpBUfCaH7VxharYCEKyLzgOJTAqC+QMH87uX81NBHTYcDwiY5jUZFVtGxUSEWYxLlPL78cg8Nptpq4Z4EwADLjb88Vb66aM2vzniddYYSpkhXPXnil/vLds6AFrdkOjH96v6d/aWSzBvpbS8buDh9jYY2Hwmvp0iAiRMnAJ7yBOnsLspdYhDfnnOOKQmNRKgieS0MEd0KknxJDGEchqA0ypwEsUFIcj3WQavSZw05va9KxKH0EwILGBaJN+wOaiOHghHox6AC1ZOxuJYWOmGk39+LlVyAdFPUM4qjDExuXdbtrwm5DL+I+Qht0qwTAJnMUsCJXnH3swqltlw3skBCDsfaQNEfmSnVGKquTTgQFD2GWiUaPCHpWlnjjtlvLUMzbmdwncQ+58P4B8jAt982NSyYp0lyStHaMkRoyFVnSVsGWqKuFbmI9F5xxIuM1ROUwU9a3BWR926qSIyCB7AEZ0OLKyF5/VNjPS+zvjFSMC0GCSqGSIb3DQEJFDEgHh4AYQBuAGQAcgBvAGkAZABkAGUAYgB1AGcAawBlAHkwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5NzM5NzM0NTE2NzCCBDEGCSqGSIb3DQEHBqCCBCIwggQeAgEAMIIEFwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQ/QLJcfSLlLtmjfTcymwnD/FHNqwICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEENMEQ+1tGEaei8mc5bPTz+uAggOgEf2U7KT8sTB79hd1I/BRV2QMc9VCb5l/jQsUEFYYfSo5R69B5jdZuDomWN4eDQ5BElkr88UqJifN40qRQ6FArlfxIVK44paq5Aa1HkfhZjXtrKR8lpflZuUcyUJT1iUQfHlGZifdAXNIExaj+Rpx2eTEk79kJR25i37Uq5pVxVj8LFiI7QT+1H2zVRaXJUBVPSyD7Gk6rugzc3eekY7qEkN/46nELpyj4/ttytdCGZdeXlRYueB78NVnnsLhWF4+K2yHBLIvle73a70negaZRq6K6bZHkZcjMSKAVUMHNdwOIApfsLQSxQTtTmspwPBw4rBeCuGxQ1dqm8WthF/CUXSD0ezhqCW/E7j7tuqCJxW0Qo20CUarNZ1Np/3MuDnHFNQavXZGuFyguHV1Mkag4v30gLMZKuI97mg6e7u0vhptzhpqfX9rq7BS10+kt8tGk6X5L5GE/BBJxgjDI/U1SC7My0OrmMf4t0V1LLGWtKmn0Okr8JfPuBHaoKAA57X9s4ZNq84brp83bqDb8Ccm2I+rB4HSIYAYKuk6mOsQjw1c3G6Pn1ase6geCPznLZWmyso0GBHLhBp062KrHxo/LE90VL6/gEcygIbDUhIScN+3Vftsf99SvmhcviALHPXXbBvpERrBEv8snLnYDlzsOADVALqFsQqm/NV5qH94f+ew3RpErNRSszz2pEUAn3mLRm6acLwpjWiTTlABvSee0I9Vndo8mXBpfvlHl1CDNb7lBT1a/tdQmvAI1AtXUsbQdaX9T/G3LaTCrRTUe/722vpQVdetx6FDJg2QmhE4oeZtvYvhEOn0niIJCwHofD2QRQZdcuiHIbIna5TXeW5n8LyjXWb1VIozlfHvWGbYUHFrcja55MEP5H3NNMgSy1pSITNfIXOwKQcFX2dSvFt+gvnc4r0Gy+Tri/qIL33lNMFQ7sjrIuyBWE8i3YLPExtV1ORAYbSc+q1AGJ/b1oeDDF6deGu1ljJlGo+6iBQlEExZmgKHtK8BgK1E5kLhfgWb8W5vr2HDTLmDB7gp6zS2QjE3PZLUl0N5Hjl3u4I9F5KmHTLrW8i/yMCBFRDGN3tj0aLpjqB4MH2o5z6y434GE7jOyuaKuJXMJzzBQZLhQh+emiEusQVDtiHyRT+L/2LXCiMmhleUxdzhMn9bBSHNH5A4uh5pRj1TmKRUoPUWHAsBghSi0zVaIbEjb+hdSscGmoaRcyRwyTzdgb4VKJncxTBNMDEwDQYJYIZIAWUDBAIBBQAEIHOCc8sWbXtR5jyU++m+8Nr5begzo7/5mDWlSBUx1vw/BBScmk7xjTZ3VUsdAXm5qUwL+5U9XAICJxA=' | base64 -d > android/app/neonsite.keystore
       - name: Compilar APK
         run: cd android && gradle assembleDebug --no-daemon
       - name: Renombrar APK
